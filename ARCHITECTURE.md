@@ -33,11 +33,11 @@ Strata is a multi-backend local LLM inference platform optimized for large MoE m
 
 | Path | Responsibility |
 |---|---|
-| `metal/` | Apple Silicon Metal C++ inference engine (`metal/src/engine/{stream.cpp,window.cpp,...}`), Metal setup (`metal/setup_mac.py`), expert streaming tools (`metal/tools/stream_experts.py`), and `third_party/metal-cpp/` (fetched on Mac, gitignored). |
-| `src/`, `include/` | Core C++ engine for CUDA/HIP backends and shared headers. |
-| `sycl/` | SYCL backend for Intel GPUs. |
+| `engine/metal/` | Apple Silicon Metal C++ inference engine (`engine/metal/src/engine/{stream.cpp,window.cpp,...}`), Metal setup (`engine/metal/setup_mac.py`), expert streaming tools (`engine/metal/tools/stream_experts.py`), and `third_party/metal-cpp/` (fetched on Mac, gitignored). |
+| `engine/src/`, `engine/include/` | Core C++ engine for CUDA/HIP backends and shared headers. |
+| `engine/sycl/` | SYCL backend for Intel GPUs. |
 | `serve/` | Python HTTP server (`serve.server`) exposing OpenAI- and Anthropic-compatible endpoints plus `/slots` live telemetry consumed by `llamacppselector`'s `StrataProvider`. |
-| `strata.py`, `strata_cli/`, `strata_control/` | Terminal CLI (`strata launch`, `strata connect`, status/stop/presets). |
+| `terminal/` | Terminal CLI (`strata launch`, `strata connect`, `terminal/setup.py`, status/stop/presets). |
 | `apps/desktop/`, `apps/host/` | Tauri desktop shell and Node host/web UI. |
 | `data/` | Expert activation profiles (e.g. `expert-profile.bin`, `expert-profile-coder.bin`) used to rank expert residency in the Metal streaming arena. |
 | `setup.sh`, `setup.py` | Developer source-checkout setup and build orchestrator (`bash ./setup.sh --setup --no-start`). |
@@ -59,13 +59,13 @@ Strata is a multi-backend local LLM inference platform optimized for large MoE m
 
 The following improvements live on top of upstream Strata (`sjseo298/Strata`):
 
-1. **Metal arena retry error reset (`metal/src/engine/stream.cpp`, `metal/src/engine/window.cpp`)**:
+1. **Metal arena retry error reset (`engine/metal/src/engine/stream.cpp`, `engine/metal/src/engine/window.cpp`)**:
    - Clears `err` at the start of `ExpertStream::make_arena(...)` and on each retry / successful break in `Window::stream_arena(...)`, preventing stale error strings from a shrunk initial attempt from poisoning a successful retry.
-2. **Automatic 256-expert coder profile selection (`metal/src/engine/window.cpp`)**:
+2. **Automatic 256-expert coder profile selection (`engine/metal/src/engine/window.cpp`)**:
    - When `STRATA_METAL_EXPERT_PROFILE` is unset, automatically selects `expert-profile-coder.bin` when `nexp_ == 256` (falling back to `expert-profile.bin` otherwise).
-3. **TQ1_0 tensor tolerance in Mac expert streaming setup (`metal/setup_mac.py`)**:
+3. **TQ1_0 tensor tolerance in Mac expert streaming setup (`engine/metal/setup_mac.py`)**:
    - Wraps `X.size_bytes(native)` in `experts_file()` with `try/except`, emitting a warning and falling back to direct streaming from the model file instead of crashing when a pack uses unsupported tensor formats (e.g., `TQ1_0`).
 4. **Mac `metal-cpp` gitignore (`.gitignore`)**:
-   - Ignores `/third_party/metal-cpp/` downloaded during macOS builds so the working tree stays clean.
+   - Ignores `/third_party/metal-cpp/` and `/engine/third_party/metal-cpp/` downloaded during macOS builds so the working tree stays clean.
 5. **Local model download & packaging suite (fork-only scripts)**:
    - `download_iq3_s.sh`, `download_unsloth_q4.sh`, `download_ista_coder.sh`, `download_gyro_coder_l.sh`, `download_gyro_l_after_coder.sh`, `download_model4.sh`, `download_suite.sh`, `run_remaining_downloads.sh` (resilient HTTP/1.1 downloads and 262k-context packaging).

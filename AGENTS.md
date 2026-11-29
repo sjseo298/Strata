@@ -118,15 +118,15 @@ follow it whether a person or an agent writes the text. The short version:
 
 Every upstream sync MUST preserve these local fork enhancements:
 
-1. **Metal Arena Retry Error Reset (`metal/src/engine/stream.cpp`, `metal/src/engine/window.cpp`)**:
+1. **Metal Arena Retry Error Reset (`engine/metal/src/engine/stream.cpp`, `engine/metal/src/engine/window.cpp`)**:
    - `ExpertStream::make_arena(...)` clears `err` (`err.clear();`) at entry.
    - `Window::stream_arena(...)` clears `err` at the start of each retry iteration and before `break;` upon a successful `make_arena(...)`, preventing stale errors from a shrunk initial attempt from aborting a valid retry.
-2. **Automatic 256-Expert Coder Profile Selection (`metal/src/engine/window.cpp`)**:
+2. **Automatic 256-Expert Coder Profile Selection (`engine/metal/src/engine/window.cpp`)**:
    - When `STRATA_METAL_EXPERT_PROFILE` is unset, selects `expert-profile-coder.bin` when `nexp_ == 256` and `expert-profile.bin` otherwise.
-3. **TQ1_0 Tensor Tolerance in Mac Expert Setup (`metal/setup_mac.py`)**:
+3. **TQ1_0 Tensor Tolerance in Mac Expert Setup (`engine/metal/setup_mac.py`)**:
    - Wraps `X.size_bytes(native)` in `experts_file()` inside `try/except`, emitting a warning (`S.warn(...)`) and returning cleanly so the engine streams directly from the model file instead of crashing on `TQ1_0` packs.
 4. **macOS `metal-cpp` Gitignore (`.gitignore`)**:
-   - Keeps `/third_party/metal-cpp/` ignored.
+   - Keeps `/third_party/metal-cpp/` and `/engine/third_party/metal-cpp/` ignored.
 5. **Local Model Download & Packaging Scripts (fork-only)**:
    - Preserve `download_iq3_s.sh`, `download_unsloth_q4.sh`, `download_ista_coder.sh`, `download_gyro_coder_l.sh`, `download_gyro_l_after_coder.sh`, `download_model4.sh`, `download_suite.sh`, `run_remaining_downloads.sh`, and `ARCHITECTURE.md`.
 
@@ -150,12 +150,16 @@ Every upstream sync MUST preserve these local fork enhancements:
    git merge --no-edit "$REMOTE/main"
    ```
    - `ARCHITECTURE.md`, `download_*.sh`, `run_remaining_downloads.sh`, and this `Fork Maintenance & Upstream Sync` section in `AGENTS.md`: **Fork wins** (keep upstream `AGENTS.md` updates above the separator).
-   - `metal/src/engine/{stream.cpp,window.cpp}`, `metal/setup_mac.py`, `.gitignore`: **Union merge** — adopt upstream engine improvements while keeping items 1–4 above intact (unless upstream natively implemented the exact same fix).
-   - All other upstream files (`src/`, `include/`, `sycl/`, `serve/`, `apps/`, `strata_cli/`): **Upstream wins**.
+   - `engine/metal/src/engine/{stream.cpp,window.cpp}`, `engine/metal/setup_mac.py`, `.gitignore`: **Union merge** — adopt upstream engine improvements while keeping items 1–4 above intact (unless upstream natively implemented the exact same fix).
+   - All other upstream files (`engine/src/`, `engine/include/`, `engine/sycl/`, `serve/`, `apps/`, `terminal/`): **Upstream wins**.
    - Ensure zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain.
-4. **Mandatory Build**:
+4. **Mandatory Non-Interactive Metal Build**:
+   Note: Starting in Strata 0.2.16+, `bash ./setup.sh --setup --no-start` may prompt interactively for model size (`Which size? [1]:`). Build the Metal engine directly via CMake (reconfiguring `build-metal` cleanly if `CMAKE_HOME_DIRECTORY` changed):
    ```sh
-   bash ./setup.sh --setup --no-start
+   METAL_CPP="$(pwd)/third_party/metal-cpp"
+   [ -d "$METAL_CPP" ] || METAL_CPP="$(pwd)/engine/third_party/metal-cpp"
+   cmake -S engine/metal -B build-metal -DCMAKE_BUILD_TYPE=Release -DMETAL_CPP_DIR="$METAL_CPP" && \
+   cmake --build build-metal -j$(sysctl -n hw.ncpu)
    ```
 5. **Mandatory Smoke Test**:
    ```sh
