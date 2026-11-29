@@ -153,8 +153,8 @@ Every upstream sync MUST preserve these local fork enhancements:
    - `engine/metal/src/engine/{stream.cpp,window.cpp}`, `engine/metal/setup_mac.py`, `.gitignore`: **Union merge** — adopt upstream engine improvements while keeping items 1–4 above intact (unless upstream natively implemented the exact same fix).
    - All other upstream files (`engine/src/`, `engine/include/`, `engine/sycl/`, `serve/`, `apps/`, `terminal/`): **Upstream wins**.
    - Ensure zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain.
-4. **Mandatory Non-Interactive Metal Build**:
-   Note: Starting in Strata 0.2.16+, `bash ./setup.sh --setup --no-start` may prompt interactively for model size (`Which size? [1]:`). Build the Metal engine directly via CMake (reconfiguring `build-metal` cleanly if `CMAKE_HOME_DIRECTORY` changed):
+4. **Mandatory Non-Interactive Metal Build — Ready-to-Use Binary**:
+   **Never finish a sync with only a git merge.** Always leave `build-metal/strata` freshly compiled and verified ready to use for the new `HEAD`. Note: Starting in Strata 0.2.16+, `bash ./setup.sh --setup --no-start` may prompt interactively for model size (`Which size? [1]:`). Build the Metal engine directly via CMake (reconfiguring `build-metal` cleanly if `CMAKE_HOME_DIRECTORY` changed):
    ```sh
    METAL_CPP="$(pwd)/third_party/metal-cpp"
    [ -d "$METAL_CPP" ] || METAL_CPP="$(pwd)/engine/third_party/metal-cpp"
