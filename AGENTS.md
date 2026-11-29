@@ -99,3 +99,73 @@ follow it whether a person or an agent writes the text. The short version:
   [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
   testing, and say what you did not test.
 - Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+
+---
+
+## Fork Maintenance & Upstream Sync (`sjseo298/Strata`)
+
+> Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before modifying the Metal engine or synchronizing with upstream.
+
+### Fork Identity
+
+| Item | Value |
+|---|---|
+| Fork (`origin`) | `https://github.com/sjseo298/Strata` |
+| Upstream (`upstream`) | `https://github.com/Niko1221/Strata.git` (if missing locally, add via `git remote add upstream https://github.com/Niko1221/Strata.git`) |
+| Tracking branch | `main` (tracks `origin/main`, syncs from `upstream/main`) |
+| Architecture doc | [`ARCHITECTURE.md`](ARCHITECTURE.md) |
+| Orchestrator | `llamacppselector` (`StrataProvider` + `EngineUpdater.Component.strata`) |
+
+### Fork Improvements Over Upstream (MUST BE PRESERVED)
+
+Every upstream sync MUST preserve these local fork enhancements:
+
+1. **Metal Arena Retry Error Reset (`metal/src/engine/stream.cpp`, `metal/src/engine/window.cpp`)**:
+   - `ExpertStream::make_arena(...)` clears `err` (`err.clear();`) at entry.
+   - `Window::stream_arena(...)` clears `err` at the start of each retry iteration and before `break;` upon a successful `make_arena(...)`, preventing stale errors from a shrunk initial attempt from aborting a valid retry.
+2. **Automatic 256-Expert Coder Profile Selection (`metal/src/engine/window.cpp`)**:
+   - When `STRATA_METAL_EXPERT_PROFILE` is unset, selects `expert-profile-coder.bin` when `nexp_ == 256` and `expert-profile.bin` otherwise.
+3. **TQ1_0 Tensor Tolerance in Mac Expert Setup (`metal/setup_mac.py`)**:
+   - Wraps `X.size_bytes(native)` in `experts_file()` inside `try/except`, emitting a warning (`S.warn(...)`) and returning cleanly so the engine streams directly from the model file instead of crashing on `TQ1_0` packs.
+4. **macOS `metal-cpp` Gitignore (`.gitignore`)**:
+   - Keeps `/third_party/metal-cpp/` ignored.
+5. **Local Model Download & Packaging Scripts (fork-only)**:
+   - Preserve `download_iq3_s.sh`, `download_unsloth_q4.sh`, `download_ista_coder.sh`, `download_gyro_coder_l.sh`, `download_gyro_l_after_coder.sh`, `download_model4.sh`, `download_suite.sh`, `run_remaining_downloads.sh`, and `ARCHITECTURE.md`.
+
+### Upstream Sync Procedure (Mandatory for Any Agent)
+
+1. **Verify Remote & Fast-Exit Check**:
+   ```sh
+   git status --short
+   REMOTE=$(git remote | grep -q '^upstream$' && echo upstream || echo origin)
+   git fetch "$REMOTE" main
+   git rev-list --count "HEAD..$REMOTE/main"
+   ```
+   If the count is `0` and `./build-metal/strata --version` succeeds for `HEAD`, stop immediately (fast-exit).
+2. **Inspect Fork Delta**:
+   ```sh
+   git log --oneline "$REMOTE/main..HEAD"
+   git diff --stat "$REMOTE/main...HEAD"
+   ```
+3. **Merge & Resolve Conflicts**:
+   ```sh
+   git merge --no-edit "$REMOTE/main"
+   ```
+   - `ARCHITECTURE.md`, `download_*.sh`, `run_remaining_downloads.sh`, and this `Fork Maintenance & Upstream Sync` section in `AGENTS.md`: **Fork wins** (keep upstream `AGENTS.md` updates above the separator).
+   - `metal/src/engine/{stream.cpp,window.cpp}`, `metal/setup_mac.py`, `.gitignore`: **Union merge** — adopt upstream engine improvements while keeping items 1–4 above intact (unless upstream natively implemented the exact same fix).
+   - All other upstream files (`src/`, `include/`, `sycl/`, `serve/`, `apps/`, `strata_cli/`): **Upstream wins**.
+   - Ensure zero conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) remain.
+4. **Mandatory Build**:
+   ```sh
+   bash ./setup.sh --setup --no-start
+   ```
+5. **Mandatory Smoke Test**:
+   ```sh
+   (test -x build-metal/strata && ./build-metal/strata --version) || \
+   (test -x engine/strata && ./engine/strata --version) || \
+   (test -x build/strata && ./build/strata --version) || \
+   (test -x strata && ./strata --version)
+   ```
+6. **Git Commit & Push Policy**:
+   - Leave the merge cleanly committed on local `main`.
+   - **Do NOT run `git push`** when invoked by `llamacppselector`'s `EngineUpdater` (the host pushes to `origin/main` after validating its APFS binary snapshot smoke test). Only push manually when explicitly requested by the user.
