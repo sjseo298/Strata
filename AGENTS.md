@@ -134,6 +134,8 @@ Every upstream sync MUST preserve these local fork enhancements:
    - Keeps `/third_party/metal-cpp/` and `/engine/third_party/metal-cpp/` ignored.
 5. **Local Model Download & Packaging Scripts (fork-only)**:
    - Preserve `download_iq3_s.sh`, `download_unsloth_q4.sh`, `download_ista_coder.sh`, `download_gyro_coder_l.sh`, `download_gyro_l_after_coder.sh`, `download_model4.sh`, `download_suite.sh`, `run_remaining_downloads.sh`, and `ARCHITECTURE.md`.
+6. **Looped Adapter Chunked Prefill on Metal Streaming (`engine/metal/src/engine/{window.cpp,loop.inc,msl/loop.metal}`)**:
+   - Enables the matrix-unit `prompt_chunk` (1024-token chunks) path when `--loop-adapter` is active in Metal streaming mode (`STRATA_METAL_STREAM=1`), adding `loop_lora_a_f16`, arena-backed loop scratch buffers (`lp_anchor`, `lp_mprev`, `lp_ns`, `lp_na`, `lp_rms`, `lp_tmp`, `lp_flag`), full multi-pass core execution with `run_cut_l_` physical-layer mapping, and `loop_tap_here` DFlash2 tap gating (`STRATA_METAL_PROMPT=window` remains available for A/B parity). Speedup measured on Apple M4 Max (`IQ3_XXS`, `T=2`): `18.9 → 72.0 tok/s` at 1.4K tokens (`3.8×`), `91.6 tok/s` at 5.4K tokens (`4.8×`).
 
 ### Upstream Sync Procedure (Mandatory for Any Agent)
 

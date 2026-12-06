@@ -69,3 +69,5 @@ The following improvements live on top of upstream Strata (`sjseo298/Strata`):
    - Ignores `/third_party/metal-cpp/` and `/engine/third_party/metal-cpp/` downloaded during macOS builds so the working tree stays clean.
 5. **Local model download & packaging suite (fork-only scripts)**:
    - `download_iq3_s.sh`, `download_unsloth_q4.sh`, `download_ista_coder.sh`, `download_gyro_coder_l.sh`, `download_gyro_l_after_coder.sh`, `download_model4.sh`, `download_suite.sh`, `run_remaining_downloads.sh` (resilient HTTP/1.1 downloads and 262k-context packaging).
+6. **Looped adapter chunked prefill on Metal streaming (`engine/metal/src/engine/{window.cpp,loop.inc,msl/loop.metal}`)**:
+   - Routes `--loop-adapter` prompts through the 1024-token matrix-unit `prompt_chunk` path when streaming on Apple Silicon (`3.8×–4.8×` faster prefill: `72–91.6 tok/s` vs `18.9 tok/s` on M4 Max `IQ3_XXS` `T=2`, with `STRATA_METAL_PROMPT=window` retained for A/B parity).

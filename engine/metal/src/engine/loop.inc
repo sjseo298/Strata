@@ -349,6 +349,10 @@ int Window::loop_qi(int l) const {
 }
 bool Window::loop_tap_here(int l) const { return !lp_ || (lp_->core(l) ? pass_ == lp_->T - 1 : pass_ == 0); }
 int Window::loop_extra_qsa() const { return lp_ ? (lp_->T - 1) * lp_->nqc : 0; }
+int Window::loop_core_start() const { return lp_ ? lp_->core_start : 0; }
+int Window::loop_core_end() const { return lp_ ? lp_->core_end : 0; }
+int Window::loop_passes() const { return lp_ ? lp_->T : 1; }
+int Window::loop_max_rank() const { return kLoopMaxRank; }
 // every GDN state slot with the physical layer whose weights it runs (fold, the slot lists)
 std::vector<std::pair<int, int>> Window::gdn_slots() const {
     std::vector<std::pair<int, int>> v;
@@ -363,42 +367,52 @@ std::vector<std::pair<int, int>> Window::gdn_slots() const {
     return v;
 }
 
-// y[t] += B_eff (A x[t]) for the (pass_, l, target) LoRA, when there is one.  x / y: FP32 rows (x_stride, y_stride floats).
-void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
-                       size_t y_off, uint32_t ys, int ntok) {
+// y[t] += B_eff (A x[t]) for the (pass_, l, target) LoRA, when there is one.  x / y: FP32 (or FP16 x) rows.
+void Window::loop_lora_buf(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, bool x_f16,
+                           const mtl::Buffer& y, size_t y_off, uint32_t ys, const mtl::Buffer& tmp, const mtl::Buffer& flag, int ntok) {
     if (!lp_) return;
     const LoopA::Lora* q = lp_->find(pass_, l, t);
     if (!q) return;
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } a{q->in, q->out, q->rank, xs, ys};
     mtl::Dispatch d1, d2;
-    d1.p = P(lp_->lib, "loop_lora_a", {}, "loop_lora_a");
-    d1.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, q->a), mtl::Arg::B(lp_->tmp), mtl::Arg::V(a)};
+    const char* fn_a = x_f16 ? "loop_lora_a_f16" : "loop_lora_a";
+    d1.p = P(lp_->lib, fn_a, {}, fn_a);
+    d1.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, q->a), mtl::Arg::B(tmp), mtl::Arg::V(a)};
     d1.grid[0] = q->rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     nb_ = false;   // after the projection that wrote y (and whatever wrote x)
     push(ds, d1);
     if (lp_->dual && l >= lp_->core_end && (size_t) (l - lp_->core_end) < lp_->cd.size()) {   // the coda: the delta times cd_omega after </think>
         const float cd = lp_->cd[(size_t) (l - lp_->core_end)];
         d2.p = P(lp_->lib, "loop_lora_b_gated", {}, "loop_lora_b_gated");
-        d2.args = {mtl::Arg::B(lp_->tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a), mtl::Arg::B(lp_->flag), mtl::Arg::V(cd)};
+        d2.args = {mtl::Arg::B(tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a), mtl::Arg::B(flag), mtl::Arg::V(cd)};
     } else {
         d2.p = P(lp_->lib, "loop_lora_b", {}, "loop_lora_b");
-        d2.args = {mtl::Arg::B(lp_->tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
+        d2.args = {mtl::Arg::B(tmp), mtl::Arg::B(lp_->W, q->b), mtl::Arg::B(y, y_off), mtl::Arg::V(a)};
     }
     d2.grid[0] = (q->out + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
+void Window::loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
+                       size_t y_off, uint32_t ys, int ntok) {
+    if (!lp_) return;
+    loop_lora_buf(ds, l, t, x, xs, false, y, y_off, ys, lp_->tmp, lp_->flag, ntok);
+}
 // the window rows' after-</think> flags (strata_dual_coda_loop_v1): row t is 1 from the first </think> token of the sequence on.  The sequence's
 // first </think> position is kept across windows; a window starting at or before it (a rewind, a new prompt) forgets it first.
-void Window::loop_flags(const int32_t* tokens, int Tn, int64_t pos0) {
+void Window::loop_flags_into(const int32_t* tokens, int Tn, int64_t pos0, mtl::Buffer& flag) {
     if (!lp_ || !lp_->dual) return;
     LoopA& L = *lp_;
     constexpr int32_t kThinkEnd = 248069;
     if (pos0 == 0 || pos0 <= L.close_pos) L.close_pos = INT64_MAX;
-    float* f = L.flag.as<float>();
+    float* f = flag.as<float>();
     for (int t = 0; t < Tn; ++t) {
         if (L.close_pos == INT64_MAX && tokens[t] == kThinkEnd) L.close_pos = pos0 + t;
         f[t] = pos0 + t >= L.close_pos ? 1.0f : 0.0f;
     }
+}
+void Window::loop_flags(const int32_t* tokens, int Tn, int64_t pos0) {
+    if (!lp_ || !lp_->dual) return;
+    loop_flags_into(tokens, Tn, pos0, lp_->flag);
 }
 bool Window::loop_has(int l, int t) const { return lp_ && lp_->find(pass_, l, t) != nullptr; }
 
@@ -424,40 +438,51 @@ void Window::loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, c
     nb_ = false;
     push(ds, d);
 }
-void Window::loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok) {
+void Window::loop_gnorm_buf(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out,
+                            const mtl::Buffer& rms_buf, bool rms, int ntok) {
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), 0, eps_};
     const uint32_t has = rms ? 1u : 0u;
     mtl::Dispatch d;
     d.p = P(lp_->lib, "loop_gnorm", {}, "loop_gnorm");
-    d.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, w_off), mtl::Arg::B(out), mtl::Arg::B(lp_->rms), mtl::Arg::V(a), mtl::Arg::V(has)};
+    d.args = {mtl::Arg::B(x), mtl::Arg::B(lp_->W, w_off), mtl::Arg::B(out), mtl::Arg::B(rms_buf), mtl::Arg::V(a), mtl::Arg::V(has)};
     d.grid[0] = HC; d.grid[1] = (uint32_t) ntok; d.tg[0] = 256;
     push(ds, d);
 }
-// R_ = WorkspaceEntry(anchor, m_prev) for extra pass p (1..T-1)
-void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
+void Window::loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok) {
+    loop_gnorm_buf(ds, x, w_off, out, lp_->rms, rms, ntok);
+}
+// R = WorkspaceEntry(anchor, m_prev) for extra pass p (1..T-1)
+void Window::loop_entry_buf(std::vector<mtl::Dispatch>& ds, int p, const mtl::Buffer& R, const mtl::Buffer& anchor,
+                            const mtl::Buffer& mprev, const mtl::Buffer& ns, const mtl::Buffer& na, const mtl::Buffer& rms_buf,
+                            const mtl::Buffer& tmp, int ntok) {
     LoopA& L = *lp_;
     if (L.dual) {   // every extra pass restarts from the core's input state (the trainer's R_entries[12])
-        loop_copy(ds, L.anchor, R_, ntok);
+        loop_copy(ds, anchor, R, ntok);
         return;
     }
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.entry_rank, eps_};
     nb_ = false;
-    loop_gnorm(ds, L.mprev, L.we_ns, L.ns, false, ntok);
+    loop_gnorm_buf(ds, mprev, L.we_ns, ns, rms_buf, false, ntok);
     nb_ = true;   // beside: the two norms are independent
-    loop_gnorm(ds, L.anchor, L.we_na, L.na, true, ntok);
+    loop_gnorm_buf(ds, anchor, L.we_na, na, rms_buf, true, ntok);
     mtl::Dispatch d1, d2;
     d1.p = P(L.lib, "loop_ws_a", {}, "loop_ws_a");
-    d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(L.tmp), mtl::Arg::V(a)};
+    d1.args = {mtl::Arg::B(ns), mtl::Arg::B(na), mtl::Arg::B(L.W, L.we_a), mtl::Arg::B(tmp), mtl::Arg::V(a)};
     d1.grid[0] = (uint32_t) L.entry_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
     d2.p = P(L.lib, "loop_ws_comb", {}, "loop_ws_comb");
-    d2.args = {mtl::Arg::B(L.anchor), mtl::Arg::B(L.ns), mtl::Arg::B(L.rms), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, L.we_b),
-               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+    d2.args = {mtl::Arg::B(anchor), mtl::Arg::B(ns), mtl::Arg::B(rms_buf), mtl::Arg::B(tmp), mtl::Arg::B(L.W, L.we_b),
+               mtl::Arg::B(L.W, L.we_gs[(size_t) p - 1]), mtl::Arg::B(L.W, L.we_gm[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
 }
-// R_ = CrossPassMixer_step(R_, m_prev) for extra pass p
-void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok) {
+void Window::loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok) {
+    LoopA& L = *lp_;
+    loop_entry_buf(ds, p, R_, L.anchor, L.mprev, L.ns, L.na, L.rms, L.tmp, ntok);
+}
+// R = CrossPassMixer_step(R, m_prev) for extra pass p
+void Window::loop_mixer_buf(std::vector<mtl::Dispatch>& ds, int p, int step, const mtl::Buffer& R, const mtl::Buffer& mprev,
+                            const mtl::Buffer& ns, const mtl::Buffer& rms_buf, const mtl::Buffer& tmp, int ntok) {
     LoopA& L = *lp_;
     const LoopA::Mix& m = L.mix[(size_t) step];
     struct { uint32_t n_embd, hc, hc_dim, rank; float eps; } a{N, HC, (uint32_t) (HC * N), (uint32_t) L.mixer_rank, eps_};
@@ -466,40 +491,44 @@ void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int nto
         nb_ = false;
         mtl::Dispatch n1;
         n1.p = P(L.lib, "loop_dual_norm", {}, "loop_dual_norm");
-        n1.args = {mtl::Arg::B(R_), mtl::Arg::B(L.mprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(L.ns), mtl::Arg::V(da)};
+        n1.args = {mtl::Arg::B(R), mtl::Arg::B(mprev), mtl::Arg::B(L.W, m.norm), mtl::Arg::B(ns), mtl::Arg::V(da)};
         n1.grid[0] = 1; n1.grid[1] = (uint32_t) ntok; n1.tg[0] = 256;
         push(ds, n1);
         mtl::Dispatch d1, ds1, d2;
         struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{(uint32_t) (HC * N), 0, (uint32_t) L.mixer_rank, (uint32_t) (HC * N), 0};
         d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
-        d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
+        d1.args = {mtl::Arg::B(ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(tmp), mtl::Arg::V(la)};
         d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
         push(ds, d1);
         const uint32_t nsil = (uint32_t) (ntok * L.mixer_rank);
         ds1.p = P(L.lib, "loop_silu", {}, "loop_silu");
-        ds1.args = {mtl::Arg::B(L.tmp), mtl::Arg::V(nsil)};
+        ds1.args = {mtl::Arg::B(tmp), mtl::Arg::V(nsil)};
         ds1.grid[0] = (nsil + 255) / 256; ds1.tg[0] = 256;
         push(ds, ds1);
         d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
-        d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
-                   mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+        d2.args = {mtl::Arg::B(R), mtl::Arg::B(tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+                   mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
         d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
         push(ds, d2);
         return;
     }
     nb_ = false;
-    loop_gnorm(ds, L.mprev, m.norm, L.ns, false, ntok);
+    loop_gnorm_buf(ds, mprev, m.norm, ns, rms_buf, false, ntok);
     mtl::Dispatch d1, d2;
     struct { uint32_t in_dim, out_dim, rank, x_stride, y_stride; } la{(uint32_t) (HC * N), 0, (uint32_t) L.mixer_rank, (uint32_t) (HC * N), 0};
     d1.p = P(L.lib, "loop_lora_a", {}, "loop_lora_a");
-    d1.args = {mtl::Arg::B(L.ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(L.tmp), mtl::Arg::V(la)};
+    d1.args = {mtl::Arg::B(ns), mtl::Arg::B(L.W, m.a), mtl::Arg::B(tmp), mtl::Arg::V(la)};
     d1.grid[0] = (uint32_t) L.mixer_rank; d1.grid[1] = (uint32_t) ntok; d1.tg[0] = 256;
     push(ds, d1);
     d2.p = P(L.lib, "loop_mix_comb", {}, "loop_mix_comb");
-    d2.args = {mtl::Arg::B(R_), mtl::Arg::B(L.tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
-               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R_), mtl::Arg::V(a)};
+    d2.args = {mtl::Arg::B(R), mtl::Arg::B(tmp), mtl::Arg::B(L.W, m.b), mtl::Arg::B(L.W, m.g[(size_t) p - 1]),
+               mtl::Arg::B(L.W, m.dk[(size_t) p - 1]), mtl::Arg::B(R), mtl::Arg::V(a)};
     d2.grid[0] = (uint32_t) (HC * N + 255) / 256; d2.grid[1] = (uint32_t) ntok; d2.tg[0] = 256;
     push(ds, d2);
+}
+void Window::loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok) {
+    LoopA& L = *lp_;
+    loop_mixer_buf(ds, p, step, R_, L.mprev, L.ns, L.rms, L.tmp, ntok);
 }
 
 // layers 1..NL-1 of a window, looped: prelude and core pass 0, the extra core passes, the coda

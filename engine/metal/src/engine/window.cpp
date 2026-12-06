@@ -429,16 +429,30 @@ private:
     int loop_qi(int l) const;
     std::vector<std::pair<int, int>> gdn_slots() const;
     int loop_extra_qsa() const;   // the looped core's extra QSA slots (0 when stock)
+    int loop_core_start() const;
+    int loop_core_end() const;
+    int loop_passes() const;
+    int loop_max_rank() const;
     bool loop_tap_here(int l) const;   // DFlash2 taps: a core layer's on its last pass, the others' on pass 0
     bool loop_has(int l, int t) const;
     void loop_flags(const int32_t* tokens, int Tn, int64_t pos0);   // the dual-coda file: the rows' after-</think> flags
+    void loop_flags_into(const int32_t* tokens, int Tn, int64_t pos0, mtl::Buffer& flag);
     void loop_lora(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, const mtl::Buffer& y,
                    size_t y_off, uint32_t ys, int ntok);
+    void loop_lora_buf(std::vector<mtl::Dispatch>& ds, int l, int t, const mtl::Buffer& x, uint32_t xs, bool x_f16,
+                       const mtl::Buffer& y, size_t y_off, uint32_t ys, const mtl::Buffer& tmp, const mtl::Buffer& flag, int ntok);
     void loop_materialize(std::vector<mtl::Dispatch>& ds, int l, int ntok);
     void loop_copy(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& src, const mtl::Buffer& dst, int ntok);
     void loop_gnorm(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out, bool rms, int ntok);
+    void loop_gnorm_buf(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& x, size_t w_off, const mtl::Buffer& out,
+                        const mtl::Buffer& rms_buf, bool rms, int ntok);
     void loop_entry(std::vector<mtl::Dispatch>& ds, int p, int ntok);
+    void loop_entry_buf(std::vector<mtl::Dispatch>& ds, int p, const mtl::Buffer& R, const mtl::Buffer& anchor,
+                        const mtl::Buffer& mprev, const mtl::Buffer& ns, const mtl::Buffer& na, const mtl::Buffer& rms_buf,
+                        const mtl::Buffer& tmp, int ntok);
     void loop_mixer(std::vector<mtl::Dispatch>& ds, int p, int step, int ntok);
+    void loop_mixer_buf(std::vector<mtl::Dispatch>& ds, int p, int step, const mtl::Buffer& R, const mtl::Buffer& mprev,
+                        const mtl::Buffer& ns, const mtl::Buffer& rms_buf, const mtl::Buffer& tmp, int ntok);
     void loop_layers(std::vector<mtl::Dispatch>& ds, int Tn, int64_t pos0);
 public:
     bool looped() const { return lp_ != nullptr; }
@@ -3364,6 +3378,7 @@ struct Window::PromptGemm {
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
+    mtl::Buffer lp_anchor, lp_mprev, lp_ns, lp_na, lp_rms, lp_tmp, lp_flag;   // --loop-adapter scratch [MT]
 };
 
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
@@ -3458,6 +3473,12 @@ bool Window::prompt_gemm_init(std::string& err) {
             p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD); p.normW = F32(MT * G_HCD);
             p.Wpk = F16((size_t) G_HCD * N); p.Wpv = F16((size_t) N * N);
         }
+        if (lp_) {
+            p.lp_anchor = F32(MT * HC * N); p.lp_mprev = F32(MT * HC * N);
+            p.lp_ns = F32(MT * HC * N); p.lp_na = F32(MT * HC * N);
+            p.lp_rms = F32(MT * HC); p.lp_tmp = F32(MT * (size_t) loop_max_rank());
+            p.lp_flag = F32(MT);
+        }
     };
     make();
     measure = false;
@@ -3491,6 +3512,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         pend_fold_ = 0;
     }
     const int T = Tn;
+    if (lp_) loop_flags_into(tokens, T, pos0, p.lp_flag);
     // ---- the embeddings into every stream, the PLE rows
     {
         const gguf::Tensor& te = TN("token_embd.weight");
@@ -3516,6 +3538,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     }
     std::vector<mtl::Dispatch> ds;
     std::vector<int> cuts;
+    std::vector<int> cut_l;
     nb_ = false;
     auto D = [&](const mtl::Pipeline* pp, std::vector<mtl::Arg> a, uint32_t gx, uint32_t gy, uint32_t tg, uint32_t gz = 1) {
         mtl::Dispatch d;
@@ -3578,11 +3601,21 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     }
     const int MB = (int) max_cells_ / 4 + 2;
     (void) MB;
-    for (int l = 0; l < G_NL; ++l) {
+    auto pg_lora = [&](int l, int t, const mtl::Buffer& x, uint32_t xs, bool x_f16, const mtl::Buffer& y, uint32_t ys) {
+        if (!lp_) return;
+        loop_lora_buf(ds, l, t, x, xs, x_f16, y, 0, ys, p.lp_tmp, p.lp_flag, T);
+    };
+    auto pg_materialize = [&](int l) {
+        const gguf::Tensor& tn = TN("blk." + std::to_string(l) + ".hc_attn_norm.weight");
+        GrArgs a{N, HC, LR, (uint32_t) T, 1u, eps_};
+        D(P(lib_, k_norm(), {}, k_norm()), {mtl::Arg::B(p.R), mtl::Arg::B(p.bo), mtl::Arg::B(p.inj[ci]), mtl::Arg::B(W_, tn.offset),
+                                            mtl::Arg::B(p.YE), mtl::Arg::V(a)}, HC, T, 256);
+    };
+    auto pg_layer = [&](int l, bool apply_first) {
         const std::string b = "blk." + std::to_string(l) + ".";
-        hc_read(b + "hc_attn", l > 0 && !(l == 1 && ple_on_));
+        hc_read(b + "hc_attn", apply_first);
         if (l % 4 != 3) {
-            const int gi = l - l / 4;
+            const int gi = loop_gi(l);
             dq(TN(b + "attn_qkv.weight"), p.Wqkv);
             dq(TN(b + "attn_gate.weight"), p.Wz);
             dq(TN(b + "ssm_alpha.weight"), p.Wal);
@@ -3592,6 +3625,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
             gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
             gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
+            pg_lora(l, kGdnQkv, p.mixed, N, false, p.qkv, G_CONV);
+            pg_lora(l, kGdnZ, p.mixed, N, false, p.z, G_ZV);
+            pg_lora(l, kGdnA, p.mixed, N, false, p.al, G_HV);
+            pg_lora(l, kGdnB, p.mixed, N, false, p.be, G_HV);
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
             D(PP(p.lgdn, "gdn_pre"),
               {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
@@ -3604,8 +3641,10 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                                        mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
+            pg_lora(l, kGdnOut, p.yg, G_ZV, false, p.bo, N);
+            pg_lora(l, kAttn, p.mixed, N, false, p.bo, N);
         } else {
-            const int qi = l / 4;
+            const int qi = loop_qi(l);
             dq(TN(b + "attn_q.weight"), p.Wq);
             dq(TN(b + "attn_k.weight"), p.Wk);
             dq(TN(b + "attn_v.weight"), p.Wv);
@@ -3617,6 +3656,9 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
             gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
             gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
+            pg_lora(l, kQsaQ, p.mixed, N, false, p.qfull, G_QFULL);
+            pg_lora(l, kQsaK, p.mixed, N, false, p.kcur, G_KV);
+            pg_lora(l, kQsaV, p.mixed, N, false, p.vcur, G_KV);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
             D(PP(p.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
@@ -3652,6 +3694,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
             }
             gemm(p.xqh, p.Wout, p.bo, T, N, G_QOUT);
+            pg_lora(l, kQsaO, p.flash ? p.xqh : p.XQ, G_QOUT, p.flash, p.bo, N);
+            pg_lora(l, kAttn, p.mixed, N, false, p.bo, N);
         }
         if (l == 0 && ple_on_) {
             // layer 0's attention write applied to R happens in the FFN read below; the PLE block comes after the FFN
@@ -3668,6 +3712,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         dq(tu_, p.Wshu);
         dq(td_, p.Wshd);
         gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
+        pg_lora(l, kMoeGate, p.mixed, N, false, p.logits, (uint32_t) nexp_);
         const uint32_t nt = (uint32_t) T;
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
         const int nent = T * TOPK, nblk = (nent + 1023) / 1024;
@@ -3722,7 +3767,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         arena_args(gu);
         gu.indirect = &p.meta;
         gu.ind_off = 2 * 4;
-        if (stream_) cuts.push_back((int) ds.size());   // the host's turn: this layer's experts put in place
+        if (stream_) { cuts.push_back((int) ds.size()); cut_l.push_back(l); }   // the host's turn: this layer's experts put in place
         push(ds, gu);
         if (hd) had_rows_ind(ds, p.lib, "pg:", p.HS, p.meta);
         mtl::Dispatch dn;
@@ -3743,14 +3788,18 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
           (T * N + 255) / 256, 1, 256);
         gemm(p.mixh, p.Wshg, p.gsh, T, NFF, N);
         gemm(p.mixh, p.Wshu, p.ush, T, NFF, N);
+        pg_lora(l, kShGate, p.mixed, N, false, p.gsh, NFF);
+        pg_lora(l, kShUp, p.mixed, N, false, p.ush, NFF);
         const uint32_t nh = (uint32_t) T * NFF;
         D(PP(p.lib, "swiglu_h"), {mtl::Arg::B(p.gsh), mtl::Arg::B(p.ush), mtl::Arg::B(p.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
         gemm(p.hh, p.Wshd, p.ys, T, N, NFF);
+        pg_lora(l, kShDown, p.hh, NFF, true, p.ys, N);
         gemm(p.mixh, p.Wsg, p.sgv, T, 1, N);
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
           (T * N + 255) / 256, 1, 256);
-        if (taps_on_ && tap_slot_[l] >= 0) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
+        pg_lora(l, kMlp, p.mixed, N, false, p.bo, N);
+        if (taps_on_ && tap_slot_[l] >= 0 && loop_tap_here(l)) tap_dispatch(ds, l, p.R, p.bo, p.inj[ci], tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2
         if (l == 0 && ple_on_) {
             // layer 0's FFN write applied to R, then the PLE block (as the window, for T rows)
             const gguf::Tensor& tn = TN("blk.1.hc_attn_norm.weight");
@@ -3771,6 +3820,30 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
               {mtl::Arg::B(pleHist_), mtl::Arg::B(p.normW), kw_arg(), mtl::Arg::B(p.gated),
                mtl::Arg::B(p.R), mtl::Arg::V(pl)}, HC * N / 256, T, 256);
         }
+    };
+    if (!lp_) {
+        for (int l = 0; l < G_NL; ++l) pg_layer(l, l > 0 && !(l == 1 && ple_on_));
+    } else {
+        const int cs = loop_core_start(), ce = loop_core_end(), nT = loop_passes();
+        pass_ = 0;
+        for (int l = 0; l < ce; ++l) {
+            const bool apply = l > 0 && !(l == 1 && ple_on_) && l != cs;
+            pg_layer(l, apply);
+            if (l == cs - 1) { pg_materialize(l); loop_copy(ds, p.R, p.lp_anchor, T); }
+        }
+        pg_materialize(ce - 1);
+        for (int p_pass = 1; p_pass < nT; ++p_pass) {
+            loop_copy(ds, p.R, p.lp_mprev, T);
+            pass_ = p_pass;
+            for (int l = cs; l < ce; ++l) {
+                if (l == cs) loop_entry_buf(ds, p_pass, p.R, p.lp_anchor, p.lp_mprev, p.lp_ns, p.lp_na, p.lp_rms, p.lp_tmp, T);
+                loop_mixer_buf(ds, p_pass, l - cs, p.R, p.lp_mprev, p.lp_ns, p.lp_rms, p.lp_tmp, T);
+                pg_layer(l, false);
+                pg_materialize(l);
+            }
+        }
+        pass_ = 0;
+        for (int l = ce; l < G_NL; ++l) pg_layer(l, l > ce);
     }
     // the last layer's write applied to R (the draft layer's K/V read the final residual rows)
     {
@@ -3802,7 +3875,9 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (stream_) {
         seg_T_ = T;
         cut_ids_ = p.ids.as<int32_t>();
+        run_cut_l_ = lp_ ? &cut_l : nullptr;
         cx_->run_graph_seg(ds, cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
+        run_cut_l_ = nullptr;
         cut_ids_ = nullptr;
     } else {
         cx_->run_graph(ds);
@@ -4090,12 +4165,13 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
                      const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err) {
     if (g_window == nullptr) { err = "metal prompt: the decode window is not up yet"; return false; }
     static const bool windows_env = std::getenv("STRATA_METAL_PROMPT") && std::string(std::getenv("STRATA_METAL_PROMPT")) == "window";
-    // shortcut: a looped core (--loop-adapter) reads its prompt in decode windows (MAXT rows each, slower); the prompt
-    // chain and the prompt GEMMs have no extra passes yet - port prompt_chain.inc when long prompts matter
-    const bool windows = windows_env || g_window->looped();
+    // Looped cores (--loop-adapter) now run on the matrix-unit prompt_chunk path when streaming (STRATA_METAL_PROMPT=window
+    // still forces decode windows for A/B parity). Non-streaming prompt_chain.inc stays on windows when looped.
+    const bool windows_nonstream = windows_env || g_window->looped();
+    const bool windows_stream = windows_env;
     static const int64_t min_rows = std::getenv("STRATA_METAL_PROMPT_MIN") ? std::atoll(std::getenv("STRATA_METAL_PROMPT_MIN")) : 32;
-    if (!windows && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
-    if (!windows && g_window->streaming()) {
+    if (!windows_nonstream && !g_window->streaming() && n >= min_rows) return g_window->prompt(tokens, n, pos0, on_chunk, err);
+    if (!windows_stream && g_window->streaming()) {
         const char* e = std::getenv("STRATA_METAL_PROMPT_GEMM");
         const char* em = std::getenv("STRATA_METAL_PROMPT_GEMM_MIN");
         const int64_t mn = em ? std::atoll(em) : 64;
