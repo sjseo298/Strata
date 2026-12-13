@@ -114,7 +114,7 @@ namespace {
 
 int g_slot_cap = 0;   // --batch N: the window keeps N + 1 sequences' running states side by side (set_batch_slots)
 
-// Q4-KQ: the kernel sources define STRATA_KQ_DOWN to instantiate the K-quant / IQ4_XS / IQ3_S down experts (moe.metal, moe_mm.metal).
+// Q4-KQ: the kernel sources define STRATA_KQ_DOWN to instantiate the K-quant / IQ4_XS / IQ3_S / IQ2_S down experts (moe.metal, moe_mm.metal).
 // The host asks for them only when a layer's down tensor has one of those types, so a Flash-Next set (Q5_1 / Q5_0 / Q8_0 / IQ4_NL / Q2_0
 // downs) compiles the same kernel text as before and pays nothing for them.
 std::string kq_down_prelude(const gguf::File& f) {
@@ -122,7 +122,7 @@ std::string kq_down_prelude(const gguf::File& f) {
         const gguf::Tensor* t = f.find("blk." + std::to_string(l) + ".ffn_down_exps.weight");
         if (!t) continue;
         if (t->type == ref::Q2_K || t->type == ref::Q3_K || t->type == ref::Q4_K || t->type == ref::Q5_K || t->type == ref::Q6_K || t->type == ref::IQ3_S ||
-            t->type == ref::IQ4_XS)
+            t->type == ref::IQ2_S || t->type == ref::IQ4_XS)
             return "#define STRATA_KQ_DOWN 1\n";
     }
     return "";
@@ -183,7 +183,7 @@ bool f16_auto_for(const std::string& path, bool streaming) {
 // the half plane a format reads: 0 raw, 1 x * 4^-(i % 4), 2 x * 2^-8 at odd i; -1 no fp16 decode
 int x16_kind(int ty) {
     switch (ty) {
-        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::NVFP4: return 0;
+        case ref::IQ4_XS: case ref::Q8_0: case ref::IQ3_XXS: case ref::IQ3_S: case ref::IQ2_S: case ref::NVFP4: return 0;
         case ref::Q2_0: return 1;
         case ref::Q2_K: case ref::Q3_K: case ref::Q4_K: case ref::Q5_K: case ref::Q6_K: return 2;
         default: return -1;
@@ -3381,7 +3381,7 @@ struct PgEpi { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PgGdnP { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks, gu_gx, dn_gx; };   // moe_mm.metal's MmPlanArgs
 struct PgMm { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
-int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
+int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::IQ2_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
 }  // namespace
 
 struct Window::PromptGemm {
